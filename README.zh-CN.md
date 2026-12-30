@@ -45,7 +45,7 @@ brew install blackhole-2ch && sudo killall coreaudiod
 ## 编译与安装
 
 ```bash
-git clone --branch feat/auto-follow https://github.com/yikebocai/beanmic.git
+git clone --branch feat/auto-follow https://github.com/HeyXinbo/beanmic.git
 cd beanmic
 chmod +x scripts/build-app.sh
 ./scripts/build-app.sh
