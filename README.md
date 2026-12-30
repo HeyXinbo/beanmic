@@ -118,7 +118,7 @@ brew install blackhole-2ch && sudo killall coreaudiod
 ## Build & Install
 
 ```bash
-git clone https://github.com/yikebocai/beanmic.git
+git clone https://github.com/HeyXinbo/beanmic.git
 cd beanmic
 chmod +x scripts/build-app.sh
 ./scripts/build-app.sh
