@@ -10,7 +10,7 @@ private func ready(_ click: UInt32, _ focused: Bool = true, mic: Bool = false) -
 }
 
 @Test func turnWireRolesAndValidation() {
-    let requests: [TurnPacket] = [.presence(ready(123)), .request(42,91), .space(75), .result(21,.failed),
+    let requests: [TurnPacket] = [.localControl, .presence(ready(123)), .request(42,91), .space(75), .result(21,.failed),
                                   .builtInAvailable(true), .builtInAvailable(false), .bluetooth(.networkOnly), .bluetooth(.smart), .bluetooth(.direct)]
     let replies: [TurnPacket] = [.state(5,.host),.state(4,nil),.finish(88),.grant(UInt64.max),.grantBuiltIn(11),.switchToRecorder(11)]
     for packet in requests + replies {
@@ -71,10 +71,14 @@ private func ready(_ click: UInt32, _ focused: Bool = true, mic: Bool = false) -
         guest.connect(supported:true)
         pump()
     }
+    var forwardAudio = true
     func pump() {
         while !upstream.isEmpty || !downstream.isEmpty {
             while !upstream.isEmpty { host.packet(upstream.removeFirst()) }
-            while !downstream.isEmpty { guest.packet(downstream.removeFirst()) }
+            while !downstream.isEmpty {
+                guest.packet(downstream.removeFirst())
+                if forwardAudio { guest.receivedRecorderFrame() }
+            }
         }
     }
     func advance(_ seconds: Double = 0.2) {
@@ -460,4 +464,227 @@ private func ready(_ click: UInt32, _ focused: Bool = true, mic: Bool = false) -
     p.guest.disconnect()
     p.guest.connect(supported: true)
     #expect(p.upstream.count == 2)
+}
+
+@Test @MainActor func highLatencyStartsReceiverWithoutWaitingOrRetoggling() throws {
+    let p = Pair()
+    p.start()
+    p.host.packet(.bluetooth(.smart))
+    p.host.hasLatencyPeer = { true }
+    p.host.packet(.builtInAvailable(true))
+    p.host.linkDelayed = { true }
+    p.guest.builtInEnabled = true
+    p.guest.linkDelayed = { true }
+    p.guest.localFallback = { true }
+    p.guest.hasLatencyPeer = { true }
+    p.guest.startBuiltIn = { $0() }
+    p.host.request()
+    p.guest.request()
+    p.guest.tick()
+    #expect(p.guest.direct && p.guest.usingBuiltIn && p.guestMic)
+    #expect(p.upstream.first == .localControl && !p.upstream.contains(.bluetooth(.direct)))
+    #expect(p.hostEvents == 0 && p.guestEvents == 1)
+    p.guest.packet(.state(55, .receiver))
+    p.guest.packet(.grant(55))
+    p.guest.packet(.grantBuiltIn(55))
+    p.guest.packet(.finish(55))
+    p.guest.packet(.switchToRecorder(55))
+    p.guest.disconnect()
+    p.guest.tick()
+    #expect(p.guestMic && p.guestEvents == 1)
+    p.guest.space()
+    p.guest.tick()
+    #expect(!p.guestMic && !p.guest.busy && p.guestEvents == 2)
+}
+
+@Test @MainActor func congestedLocalTurnNeedsNoNetworkGrant() {
+    let p = Pair()
+    p.start()
+    p.host.sourceOpen = false
+    p.guest.builtInEnabled = true
+    p.guest.localFallback = { true }
+    p.guest.startBuiltIn = { $0() }
+    p.guest.request()
+    p.guest.tick()
+    #expect(p.guestMic && p.guest.usingBuiltIn && p.upstream.first == .localControl)
+    p.guest.space()
+    p.guest.tick()
+    #expect(!p.guestMic && p.guestEvents == 2)
+}
+
+@Test @MainActor func receiverIgnoresKeyboardEchoWithoutLocalClickDuringCongestion() {
+    let p = Pair()
+    p.start()
+    p.select = .host
+    p.guest.builtInEnabled = true
+    p.guest.linkDelayed = { true }
+    p.guest.localFallback = { true }
+    p.guest.startBuiltIn = { $0() }
+    p.guest.request()
+    p.guest.tick()
+    #expect(!p.guest.busy && !p.guest.direct && p.guestEvents == 0)
+    #expect(p.upstream == [.presence(ready(4000))])
+}
+
+@Test @MainActor func crossedGrantIsRetiredAndNextHealthyTurnWorks() throws {
+    let p = Pair()
+    p.start()
+    p.host.request()
+    p.time += 0.2
+    p.guest.tick()
+    p.pump()
+    p.host.tick()
+    let crossed = p.downstream
+    p.downstream = []
+    try #require(p.host.owner == .receiver && p.host.phase == .starting)
+    p.guest.builtInEnabled = true
+    p.guest.localFallback = { true }
+    p.guest.startBuiltIn = { $0() }
+    p.guest.request()
+    p.guest.tick()
+    crossed.forEach { p.guest.packet($0) }
+    p.pump()
+    #expect(!p.host.busy && p.guestMic && p.guestEvents == 1)
+    p.guest.space()
+    p.guest.tick()
+    p.guest.setDirect(false)
+    p.guest.localFallback = { false }
+    p.host.packet(.bluetooth(.smart))
+    p.advance(1)
+    p.guest.request()
+    p.pump()
+    p.advance()
+    #expect(p.guestMic && p.host.remoteActive && !p.guest.usingBuiltIn)
+    p.guest.space()
+    p.advance()
+    #expect(!p.guestMic && p.hostEvents == 0)
+}
+
+@Test @MainActor func grantWithoutAudioCannotOpenIME() throws {
+    for cancel in [false, true] {
+        let p = Pair()
+        p.forwardAudio = false
+        p.start()
+        p.host.request(hardware: true)
+        p.advance()
+        try #require(p.guest.phase == .starting && !p.guestMic)
+        #expect(p.guest.interceptSpace)
+        if cancel { p.guest.space() }
+        p.advance(1.6)
+        p.guest.receivedRecorderFrame()
+        p.advance()
+        #expect(!p.host.busy && !p.guest.busy && p.guestEvents == 0)
+    }
+}
+
+@Test @MainActor func congestionBeforeFirstFrameRejectsDelayedStart() throws {
+    let p = Pair()
+    p.forwardAudio = false
+    p.start()
+    p.guest.hasLatencyPeer = { true }
+    p.host.request(hardware: true)
+    p.advance()
+    try #require(p.guest.phase == .starting && !p.guestMic)
+    p.guest.linkDelayed = { true }
+    p.guest.builtInEnabled = true
+    p.guest.localFallback = { true }
+    p.guest.receivedRecorderFrame()
+    p.advance()
+    #expect(!p.host.busy && !p.guest.busy && p.guestEvents == 0)
+}
+
+@Test @MainActor func staleActivityCannotRaceIndependentNoticeOnSharedGesture() {
+    let p = Pair()
+    p.start()
+    p.select = .host
+    var fresh = true
+    p.host.packet(.bluetooth(.smart))
+    p.host.hasLatencyPeer = { true }
+    p.host.packet(.builtInAvailable(true))
+    p.host.requestFreshReply = { fresh = false }
+    p.host.hasFreshReply = { fresh }
+    p.host.request()
+    p.advance(0.3)
+    #expect(p.host.busy && !fresh && p.hostEvents == 0)
+    p.host.packet(.localControl)
+    fresh = true
+    p.advance(0.4)
+    #expect(!p.host.busy && p.hostEvents == 0 && p.guestEvents == 0)
+    p.host.packet(.bluetooth(.smart))
+    p.host.request()
+    fresh = true
+    p.advance(0.3)
+    #expect(p.hostMic && p.hostEvents == 1)
+}
+
+@Test @MainActor func staleEditableFocusDoesNotBypassHealthyArbitration() {
+    let p = Pair()
+    p.start()
+    p.select = .host
+    p.guest.localFallback = { false }
+    p.guest.builtInEnabled = true
+    p.guest.startBuiltIn = { $0() }
+    p.guest.request()
+    p.pump()
+    p.advance()
+    #expect(!p.guest.direct && !p.guestMic && p.hostMic)
+}
+
+@Test @MainActor func repeatedWeakLinkSentenceDoesNotNeedAnotherClick() throws {
+    let p = Pair()
+    p.start()
+    p.guest.builtInEnabled = true
+    p.guest.localFallback = { true }
+    p.guest.linkDelayed = { true }
+    p.guest.startBuiltIn = { $0() }
+    p.guest.request()
+    p.advance()
+    try #require(p.guestMic)
+    p.guest.local = { [unowned p] in ready(6200, mic: p.guestMic) }
+    p.guest.space()
+    p.advance()
+    p.advance(0.5)
+    p.guest.request()
+    p.advance()
+    #expect(p.guestMic && p.guestEvents == 3 && p.hostEvents == 0)
+    p.guest.space()
+    p.advance()
+    p.advance(16)
+    p.guest.request()
+    p.advance()
+    #expect(!p.guestMic && p.guestEvents == 4)
+}
+
+@Test @MainActor func delayedFallbackOptOutStillUsesCoordinatedGrant() {
+    for builtIn in [true, false] {
+        let p = Pair()
+        p.start()
+        p.host.packet(.bluetooth(builtIn ? .networkOnly : .smart))
+        p.host.packet(.builtInAvailable(builtIn))
+        p.guest.builtInEnabled = builtIn
+        p.host.hasLatencyPeer = { true }
+        p.guest.hasLatencyPeer = { true }
+        p.host.linkDelayed = { true }
+        p.guest.linkDelayed = { true }
+        p.guest.startBuiltIn = { $0() }
+        p.guest.request()
+        p.pump()
+        p.advance()
+        #expect(p.guestMic && p.guest.usingBuiltIn == builtIn && !p.guest.direct)
+    }
+}
+
+@Test @MainActor func waitingGrantDoesNotBlockNewSlowLinkShortcut() {
+    let p = Pair()
+    p.start()
+    p.forwardAudio = false
+    p.host.request()
+    p.advance()
+    p.guest.builtInEnabled = true
+    p.guest.localFallback = { true }
+    p.guest.startBuiltIn = { $0() }
+    p.guest.request()
+    p.advance()
+    p.guest.receivedRecorderFrame()
+    #expect(p.guestMic && p.guest.usingBuiltIn && !p.host.busy && p.guestEvents == 1)
 }

@@ -4,6 +4,14 @@
 
 [中文说明](README.zh-CN.md)
 
+## 1.5.4 · Local MacBook dictation on slow networks
+
+Update both Macs. On the MacBook, enable Smart Standalone and built-in microphone fallback in Auto Follow. **Click a text field on the MacBook, press Left Option + Left Command within four seconds, then finish with Space.** On a slow link the MacBook can start its built-in microphone without waiting for the host. With an editable field still focused, the shortcut works again within 15 seconds of finishing. On a healthy link the host still coordinates dictation and can switch an active sentence to the recorder. Keep BlackHole 2ch selected in WeType or Doubao.
+
+The MacBook waits for the first decoded recorder audio frame before triggering the IME. A missing frame cancels the start after 1.5 seconds.
+
+BeanMic measures round-trip time over the paired connection. At 800 ms it pauses new remote starts. Recovery requires at least five seconds of healthy measurements and an idle local turn. The physical button still goes to the Mac that holds Bluetooth. Use the MacBook shortcut when the network is slow. The IME may still need internet access.
+
 ## 1.5.3 · Recovering from network interruptions
 
 Update both Macs and enable coordinated dictation. BeanMic keeps the connection through short stalls. When the host detects delays, a new MacBook turn can use its built-in microphone if fallback is enabled. A local sentence can finish after the link comes back. An interrupted remote turn never restarts on another Mac.

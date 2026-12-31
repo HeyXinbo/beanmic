@@ -201,7 +201,7 @@ final class BeanController {
         follow?.tapReady = { [weak self] in self?.tapEnabled == true }
         if let turns = follow?.turns {
             dictationKeys.unifiedRequest = { [weak turns] in turns?.request() }
-            dictationKeys.remoteListening = { [weak turns] in turns?.remoteActive == true }
+            dictationKeys.remoteListening = { [weak turns] in turns?.interceptSpace == true }
             dictationKeys.unifiedCommit = { [weak turns] in
                 if turns?.owner != nil { turns?.space() }
                 else if DictationShortcut.isListening == true { _ = DictationShortcut.commit(plainKeyFlags: []) }

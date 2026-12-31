@@ -37,3 +37,55 @@ struct FollowHealth {
         return queued < 25 ? .send : .close
     }
 }
+
+/// Receiving a continuous stream of old packets can hide a multi-second RTT.
+/// One in-flight probe per direction bounds the queue; peer clocks are never used.
+struct FollowLatency {
+    static let limit: TimeInterval = 0.8
+    static let recovery: TimeInterval = 5
+    private var nextID: UInt64 = 0
+    private var pending: (id: UInt64, sent: TimeInterval)?
+    private var nextProbe = -TimeInterval.infinity
+    private var barrier: UInt64 = 0
+    private(set) var hasFreshReply = false
+    // A response to a probe sent after the ownership notice is also a
+    // fence for all earlier grants on this ordered connection.
+    mutating func requireFreshReply() {
+        barrier = nextID
+        nextProbe = -TimeInterval.infinity
+        hasFreshReply = false
+    }
+    private var healthySince: TimeInterval?
+    private var lastHealthy: TimeInterval?
+    private var impaired = false
+    private(set) var enabled = false
+
+    mutating func enable() { enabled = true }
+
+    mutating func probe(at now: TimeInterval) -> UInt64? {
+        guard enabled, pending == nil, now >= nextProbe else { return nil }
+        nextID &+= 1
+        pending = (nextID, now)
+        nextProbe = now + 0.4
+        return nextID
+    }
+
+    func delayed(at now: TimeInterval) -> Bool {
+        impaired || pending.map { now - $0.sent >= Self.limit } == true
+    }
+
+    mutating func echoed(_ id: UInt64, at now: TimeInterval) {
+        guard let pending, pending.id == id, now >= pending.sent else { return }
+        self.pending = nil
+        if id > barrier { hasFreshReply = true }
+        if now - pending.sent >= Self.limit {
+            impaired = true
+            healthySince = nil
+        } else if impaired {
+            // A paused run loop or a gap in sampling is not evidence of recovery.
+            if healthySince == nil || now - (lastHealthy ?? now) > 1.5 { healthySince = now }
+            lastHealthy = now
+            if let healthySince, now - healthySince >= Self.recovery { impaired = false }
+        }
+    }
+}

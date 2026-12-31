@@ -294,13 +294,13 @@ private final class SampleSink: FollowAudioOutput {
     host.end()
 }
 
-@Test(.enabled(if: ProcessInfo.processInfo.environment["BEANMIC_TEST_BONJOUR"] == "1"))
-@MainActor func v2DualGestureAndAudioOverTLS() async throws {
+@Test(.enabled(if: ProcessInfo.processInfo.environment["BEANMIC_TEST_BONJOUR"] == "1"), arguments: [false, true])
+@MainActor func v2DualGestureAndAudioOverTLS(smart: Bool) async throws {
     let key = PairingKey()
     let a = SampleSink(), b = SampleSink()
     let host = try #require(FollowSession(config:.init(role:.host,key:key), audio:a,
         readIdle:{ 5000 }, canTrigger:{ true }, preset:.nine))
-    let guest = try #require(FollowSession(config:.init(role:.receiver,key:key), audio:b,
+    let guest = try #require(FollowSession(config:.init(role:.receiver,key:key,smartStandalone:smart), audio:b,
         readIdle:{ 100 }, canTrigger:{ true }, preset:.eight))
     let h = try #require(host.turns), g = try #require(guest.turns)
     var hMic = false, gMic = false, hPosts = 0, gPosts = 0
@@ -326,6 +326,11 @@ private final class SampleSink: FollowAudioOutput {
         let previousA = a.samples, previousB = b.samples
         if i != 2 { h.request() }
         g.request()
+        if useGuest {
+            for _ in 0..<80 where !guest.receiving { try await Task.sleep(for:.milliseconds(25)) }
+            try #require(guest.receiving && !gMic)
+            host.forward([0xf8,0xff,0xfe])
+        }
         for _ in 0..<80 where h.phase != .active { try await Task.sleep(for:.milliseconds(25)) }
         try #require(h.phase == .active && h.owner == focus)
         #expect(gMic == useGuest && hMic != gMic)
@@ -596,8 +601,82 @@ private final class SampleSink: FollowAudioOutput {
     #expect(!g.direct && !mic && feed == nil && grabs == 0 && calls == 2)
     try await Task.sleep(for: .milliseconds(550))
     g.request()
+    for _ in 0..<80 where !guest.receiving { try await Task.sleep(for: .milliseconds(40)) }
+    try #require(guest.receiving && !mic)
+    host.forward([0xf8,0xff,0xfe])
     for _ in 0..<80 where h.phase != .active { try await Task.sleep(for: .milliseconds(40)) }
     #expect(h.remoteActive && !guest.usingBuiltIn && mic && calls == 3)
+    g.space()
+    g.tick()
+    #expect(!mic && calls == 4)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["BEANMIC_TEST_BONJOUR"] == "1"))
+@MainActor func pairedSlowReceiverStartsWithoutBluetoothHandoffAndReturnsAfterSpace() async throws {
+    let key = PairingKey()
+    let host = try #require(FollowSession(config: .init(role: .host, key: key),
+        audio: SampleSink(), readIdle: { 5000 }, canTrigger: { true }, preset: .nine))
+    let guest = try #require(FollowSession(config: .init(role: .receiver, key: key, smartStandalone: true),
+        audio: SampleSink(), readIdle: { 5 }, canTrigger: { true }, preset: .eight))
+    let h = try #require(host.turns), g = try #require(guest.turns)
+    var calls = 0, mic = false
+    var feed: (() -> Bool)?
+    guest.onBluetoothChange = { _ in Issue.record("No Bluetooth handoff on a live network") }
+    g.builtInEnabled = true
+    g.startBuiltIn = { feed = $0; return true }
+    g.stopBuiltIn = { feed = nil }
+    g.local = { Presence(idle: 5, click: 1, focus: true, ready: true, listening: mic) }
+    g.mic = { mic }
+    g.toggle = { _ in calls += 1; mic.toggle(); return true }
+    h.local = { Presence(idle: 5000, click: 5000, focus: false, ready: true, listening: false) }
+    h.mic = { false }
+    h.toggle = { _ in Issue.record("Echo must not fire on host"); return false }
+    host.start()
+    guest.start()
+    defer { guest.stop(); host.stop() }
+    var slow = true
+    g.linkDelayed = { slow }
+    h.linkDelayed = { slow }
+    for _ in 0..<140 where !g.localFallback() || !h.hasLatencyPeer() {
+        try await Task.sleep(for: .milliseconds(80))
+    }
+    try #require(g.compatible && g.localFallback() && h.hasLatencyPeer())
+    h.request()
+    g.request()
+    g.tick()
+    try #require(g.direct && !guest.direct && guest.usingBuiltIn && !mic)
+    for _ in 0..<42 {
+        try #require(feed?() == true)
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    #expect(mic && g.direct && calls == 1 && !h.busy && !h.deferStart())
+    g.space()
+    g.tick()
+    try #require(!mic && calls == 2 && feed == nil && !h.deferStart())
+    var desktop = false
+    h.local = { Presence(idle: 1, click: 1, focus: true, ready: true, listening: desktop) }
+    h.mic = { desktop }
+    h.toggle = { _ in desktop.toggle(); return true }
+    host.begin()
+    h.tick()
+    try #require(desktop && !mic)
+    h.space()
+    h.tick()
+    host.end()
+    h.local = { Presence(idle: 5000, click: 5000, focus: false, ready: true, listening: false) }
+    slow = false
+    for _ in 0..<60 where g.direct { try await Task.sleep(for: .milliseconds(50)) }
+    try #require(!mic && !g.direct && calls == 2 && feed == nil)
+    host.restoreAudio()
+    for _ in 0..<50 where g.localFallback() { try await Task.sleep(for: .milliseconds(50)) }
+    try #require(!g.localFallback())
+    try await Task.sleep(for: .milliseconds(500))
+    g.request()
+    for _ in 0..<80 where !guest.receiving { try await Task.sleep(for: .milliseconds(50)) }
+    try #require(guest.receiving && !mic)
+    host.forward([0xf8,0xff,0xfe])
+    for _ in 0..<80 where !h.remoteActive { try await Task.sleep(for: .milliseconds(50)) }
+    #expect(h.remoteActive && guest.receiving && !guest.usingBuiltIn && calls == 3)
     g.space()
     g.tick()
     #expect(!mic && calls == 4)

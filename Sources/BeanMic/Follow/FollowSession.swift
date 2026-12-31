@@ -92,7 +92,23 @@ final class FollowSession {
     private var releasedForSleep = false
     var direct: Bool { handoff.direct }
     var scanBeforeConnecting: Bool { handoff.scanFirst }
-    var networkDelayed: Bool { network.delayed }
+    private var latency = FollowLatency()
+    var networkDelayed: Bool { connected && (network.delayed || latency.delayed(at: now)) }
+    private var lastDelayed = false
+
+    private func sampleLink() {
+        guard connected, turns?.compatible == true else { return }
+        // Only the receiver opts in via Bonjour. The host waits for its
+        // authenticated first probe, so neither side surprises older peers.
+        if config.role == .receiver && network.supportsLatency { latency.enable() }
+        if let id = latency.probe(at: now) { network.send(.turn(.probe(id))) }
+        let delayed = networkDelayed
+        if delayed != lastDelayed {
+            lastDelayed = delayed
+            Log.write(delayed ? "双机延迟过高，暂停新的远程听写" : "双机延迟恢复")
+            onChange?()
+        }
+    }
     // Local IME control can recover before we have permission to probe BLE.
     private var independent: Bool { direct || turns?.direct == true }
     private var smart: Bool { config.role == .receiver && config.smartStandalone }
@@ -115,6 +131,9 @@ final class FollowSession {
         case .local: return "正在本机收音"
         case .idle: break
         }
+        if connected && smart && networkDelayed && turns?.builtInEnabled == true && !direct {
+            return "网络延迟 · 点本机输入框后按 ⌥ + ⌘ 使用内置麦克风"
+        }
         if direct || (connected && independent) { return directStatus }
         if connected, let turns, !turns.compatible { return turns.peerStatus }
         guard connected else {
@@ -125,7 +144,7 @@ final class FollowSession {
             return network.status
         }
         if config.role == .receiver {
-            if network.delayed { return "双机网络延迟 · 等待恢复" }
+            if networkDelayed { return "双机网络延迟 · 等待恢复" }
             if !audio.isRunning { return "已连接 · 等待 BlackHole 2ch" }
             if !canTrigger() { return "已连接 · 请检查语音输入法和辅助功能" }
             return "已连接主机 · 等待输入"
@@ -173,7 +192,14 @@ final class FollowSession {
                 }
                 coordinator.stopBuiltIn = { [weak self] in self?.builtIn.stop() }
             }
-            coordinator.linkDelayed = { [weak self] in self?.network.delayed == true }
+            coordinator.linkDelayed = { [weak self] in self?.networkDelayed == true }
+            coordinator.localFallback = { [weak self, weak coordinator] in
+                guard let self, self.smart, self.latency.enabled else { return false }
+                return coordinator?.linkDelayed() == true
+            }
+            coordinator.requestFreshReply = { [weak self] in self?.latency.requireFreshReply() }
+            coordinator.hasFreshReply = { [weak self] in self?.latency.hasFreshReply == true }
+            coordinator.hasLatencyPeer = { [weak self] in self?.latency.enabled == true }
             coordinator.deferStart = { [weak self] in
                 guard let self else { return true }
                 return self.handoffPending || self.hostHandoff.receiverIndependent
@@ -224,6 +250,7 @@ final class FollowSession {
             poll.setEventHandler { [weak self, weak turns] in
                 guard let self, let turns, !self.sleeping else { return }
                 if self.connected { turns.connect(supported: self.network.supportsTurns) }
+                self.sampleLink()
                 turns.tick()
             }
             turnTimer = poll
@@ -239,6 +266,8 @@ final class FollowSession {
         }
         network.onDisconnect = { [weak self] in
             guard let self else { return }
+            self.latency = FollowLatency()
+            self.lastDelayed = false
             self.peerWantsSerial = false
             self.requestedSerial = false
             self.peerReceipt = nil
@@ -288,6 +317,11 @@ final class FollowSession {
 
     private func reportReceiverMode() {
         guard config.role == .receiver, network.supportsHandoff, turns?.compatible == true else { return }
+        if turns?.localControl == true && !direct {
+            network.send(.turn(.localControl))
+            network.send(.turn(.builtInAvailable(turns?.builtInEnabled == true)))
+            return
+        }
         let mode: ReceiverMode = independent ? .direct : (smart ? .smart : .networkOnly)
         network.send(.turn(.bluetooth(mode)))
         if network.supportsBuiltIn {
@@ -312,7 +346,8 @@ final class FollowSession {
         // A transient TCP handshake cannot end the local fallback. Require
         // compatible control traffic and a quiet recovery interval first.
         let returning = connected && independent && turns != nil
-        if returning && (turns?.compatible != true || network.delayed) { return }
+        if returning && (turns?.compatible != true || networkDelayed ||
+                         (network.supportsLatency && !latency.hasFreshReply)) { return }
         if !direct, turns?.direct == true, handoff.readyToReturn(at: now), !busy {
             turns?.setDirect(false)
             reportReceiverMode()
@@ -597,6 +632,18 @@ final class FollowSession {
         case .turn(let message):
             if let turns {
                 turns.connect(supported: network.supportsTurns)
+                switch message {
+                case .probe(let id):
+                    guard turns.compatible else { return }
+                    if config.role == .host { latency.enable() }
+                    network.send(.turn(.echo(id)))
+                    return
+                case .echo(let id):
+                    guard turns.compatible else { return }
+                    latency.echoed(id, at: now)
+                    return
+                default: break
+                }
                 turns.packet(message)
                 if case .hello = message { reportReceiverMode() }
                 if case .bluetooth(let mode) = message, turns.compatible {
@@ -626,8 +673,9 @@ final class FollowSession {
             else { dictation.start() }
             onChange?()
         case .opus(let data):
-            guard let decoder, let pcm = try? decoder.decode(Array(data)) else { return }
+            guard let decoder, let pcm = try? decoder.decode(Array(data)), pcm.frameLength > 0 else { return }
             _ = audio.feed(pcm, gain: 2.0)
+            turns?.receivedRecorderFrame()
         case .stop:
             guard turns == nil else { return }
             guard decoder != nil else { return }

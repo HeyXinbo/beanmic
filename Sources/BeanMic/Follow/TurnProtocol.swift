@@ -60,6 +60,7 @@ enum TurnResult: UInt8 { case listening = 1, ended, failed }
 /// command accepts an arbitrary key, process, file, or string.
 enum TurnPacket: Equatable {
     case hello(UInt8) // 1.3.0, local preset identifier, never a key to execute
+    case probe(UInt64), echo(UInt64), localControl
     case presence(Presence)
     case bluetooth(ReceiverMode)
     case builtInAvailable(Bool), grantBuiltIn(UInt64), switchToRecorder(UInt64)
@@ -71,6 +72,9 @@ enum TurnPacket: Equatable {
     var body: Data {
         func bytes<T: FixedWidthInteger>(_ n: T) -> Data { withUnsafeBytes(of: n.bigEndian) { Data($0) } }
         switch self {
+        case .probe(let id): return Data([22]) + bytes(id)
+        case .echo(let id): return Data([23]) + bytes(id)
+        case .localControl: return Data([24])
         case .hello(let code): return Data([10,2,1,3,0,code])
         case .bluetooth(let mode): return Data([18,mode.rawValue])
         case .builtInAvailable(let enabled): return Data([19,enabled ? 1 : 0])
@@ -96,6 +100,9 @@ enum TurnPacket: Equatable {
         }
         switch (role,b.first,b.count) {
         case (_,10,6) where b[1...4].elementsEqual([2,1,3,0]) && InternalTrigger(rawValue: b[5]) != nil: self = .hello(b[5])
+        case (_,22,9): self = .probe(number(1))
+        case (_,23,9): self = .echo(number(1))
+        case (.host,24,1): self = .localControl
         case (.host,19,2) where b[1] < 2: self = .builtInAvailable(b[1] == 1)
         case (.receiver,20,9): self = .grantBuiltIn(number(1))
         case (.receiver,21,9): self = .switchToRecorder(number(1))

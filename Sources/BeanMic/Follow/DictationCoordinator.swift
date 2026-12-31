@@ -17,8 +17,17 @@ final class DictationCoordinator {
     var toggle: (DictationRoute.Intent) -> Bool
     var mic: () -> Bool?
     private(set) var direct = false
+    // Local IME authority during congestion does not transfer Bluetooth.
+    private(set) var localControl = false
+    private var peerLocalControl = false
+    private var lastLocalEnd = -TimeInterval.infinity
+    private var peerCanFallback: Bool { smartPeer && peerBuiltIn && hasLatencyPeer() }
+    private func confirmedHere(_ sample: Presence) -> Bool {
+        sample.click < 4000 || (last == here && sample.focus && clock() - lastLocalEnd < 15)
+    }
     private var pairedRevision: UInt64 = 0
     func setDirect(_ value: Bool) {
+        localControl = false
         guard value != direct else { return }
         interrupt()
         direct = value
@@ -26,6 +35,7 @@ final class DictationCoordinator {
         cooldown = max(cooldown, clock()+0.35)
     }
     var remoteActive: Bool { owner != nil && owner != here && phase == .active }
+    var interceptSpace: Bool { remoteActive || waitingForAudio }
     var sourceOpen = false
     var builtInEnabled = false
     var startBuiltIn: (@escaping () -> Bool) -> Bool = { _ in false }
@@ -33,9 +43,14 @@ final class DictationCoordinator {
     private var peerBuiltIn = false
     private(set) var usingBuiltIn = false
     private var frameDeadline = Double.infinity
+    private var waitingForAudio = false
     private var localBuiltIn: Bool { usingBuiltIn && owner == here }
     var deferStart: () -> Bool = { false }
     var linkDelayed: () -> Bool = { false }
+    var localFallback: () -> Bool = { false }
+    var hasLatencyPeer: () -> Bool = { false }
+    var requestFreshReply: () -> Void = {}
+    var hasFreshReply: () -> Bool = { true }
     private var splitAt: TimeInterval?
     private var smartPeer = false
     private var peerPreset: UInt8?
@@ -47,7 +62,7 @@ final class DictationCoordinator {
     private var sequence: UInt64 = 0
     private var lastRequest: UInt64 = 0
     private var lastGrant: UInt64 = 0
-    private var pending: (at:TimeInterval, source:String)?
+    private var pending: (at:TimeInterval, source:String, localHardware:Bool)?
     private var cooldown = -Double.infinity
     private var deadline = Double.infinity
     private var postedStop = false
@@ -107,6 +122,8 @@ final class DictationCoordinator {
     func disconnect() {
         if compatible && (smartPeer || role == .receiver) { splitAt = clock() }
         smartPeer = false
+        peerLocalControl = false
+        localControl = false
         online = false
         sentHello = false
         peerPreset = nil
@@ -138,6 +155,30 @@ final class DictationCoordinator {
     }
 
     func request(hardware: Bool = false) {
+        // A local shortcut is the only entry point. No delayed packet may
+        // start a fallback. Announce ownership before capturing the first frame.
+        let unstarted = owner == here && phase == .starting && !ownsTrigger && !usingBuiltIn
+        if !hardware, role == .receiver, online, compatible, (!busy || unstarted),
+           (!direct || localControl), builtInEnabled, localFallback() {
+            let sample = local()
+            guard sample.ready, !sample.listening, clock() >= cooldown, clock() >= orphanUntil else { return }
+            guard confirmedHere(sample) else { log("网络延迟，请先点本机输入框"); return }
+            if unstarted {
+                // A stale state or grant may have arrived before the key.
+                // Retire only a decoder that has never triggered the IME.
+                _ = route(nil)
+                waitingForAudio = false
+                owner = nil
+                phase = .idle
+            }
+            direct = true
+            localControl = true
+            send(.localControl)
+            requestFreshReply()
+            log("本机快捷键直接使用内置麦克风")
+            receiveIntent(here.title)
+            return
+        }
         if !leader {
             guard online, compatible, epoch > 0 else { log("等待兼容主机"); return }
             sequence &+= 1
@@ -148,17 +189,21 @@ final class DictationCoordinator {
         }
         // A shared keyboard can echo modifiers on both Macs during a split.
         // Require a fresh local click for new shortcuts in the recovery window.
-        if !hardware, owner == nil, !online || direct, let splitAt {
+        let slowHost = role == .host && online && peerCanFallback && linkDelayed()
+        if owner == nil && (slowHost || (online && direct && linkDelayed() && !hardware && !sourceOpen)) {
+            guard confirmedHere(local()) else { log("网络延迟，请先点本机输入框"); return }
+        }
+        if !hardware, owner == nil, !online, let splitAt {
             let age = clock() - splitAt
             if age < 120 && Double(local().click) >= min(age, 4) * 1000 {
                 log("网络中断，请先点本机输入框")
                 return
             }
         }
-        receiveIntent(hardware ? "录音豆" : here.title)
+        receiveIntent(hardware ? "录音豆" : here.title, localHardware: hardware && slowHost)
     }
 
-    private func receiveIntent(_ source: String) {
+    private func receiveIntent(_ source: String, localHardware: Bool = false) {
         guard clock() >= orphanUntil else { log("等待前一次触发收尾"); return }
         guard clock() >= cooldown, pending == nil else { log("合并重复请求 · " + source); return }
         if owner != nil {
@@ -169,7 +214,10 @@ final class DictationCoordinator {
         guard sourceOpen || (direct ? builtInEnabled : peerBuiltIn) else { log("请先开启录音豆"); return }
         guard !deferStart() else { log("等待主机让出蓝牙，暂不启动新听写"); return }
         guard direct || !online || compatible else { log("双机接管未就绪，禁止触发"); return }
-        pending = (clock(),source)
+        // The shared gesture can arrive here before the receiver's local
+        // ownership notice. A new round trip fences stale queued activity.
+        if online && role == .host && peerCanFallback && !localHardware { requestFreshReply() }
+        pending = (clock(),source,localHardware)
         log("收到请求 · " + source)
     }
 
@@ -182,7 +230,7 @@ final class DictationCoordinator {
     func finish() {
         pending = nil
         guard let owner, phase == .active || phase == .starting else { return }
-        if localBuiltIn && !ownsTrigger { complete(.failed); return }
+        if waitingForAudio || (localBuiltIn && !ownsTrigger) { complete(.failed); return }
         let starting = phase == .starting
         phase = .stopping
         deadline = clock()+2
@@ -216,8 +264,16 @@ final class DictationCoordinator {
         guard compatible else { return }
         if case .state(let n,_) = p { pairedRevision = n }
         if direct { return }
+        // The old request must never fire after the receiver switches to local control.
+        if role == .host, peerLocalControl || (peerCanFallback && linkDelayed()), case .request = p { return }
         switch p {
-        case .bluetooth(let mode) where role == .host: smartPeer = mode != .networkOnly
+        case .localControl where role == .host:
+            peerLocalControl = true
+            retireRemoteGrant()
+        case .bluetooth(let mode) where role == .host:
+            peerLocalControl = false
+            smartPeer = mode != .networkOnly
+            if mode == .direct { retireRemoteGrant() }
         case .builtInAvailable(let enabled) where role == .host: peerBuiltIn = enabled
         case .presence(let value) where leader: peer = (value,clock())
         case .request(let n,let seen) where leader:
@@ -229,7 +285,7 @@ final class DictationCoordinator {
         case .state(let n,let target) where !leader && n >= epoch:
             guard n != epoch || owner == target || epoch == 0 else { return }
             if n == epoch && owner != nil { return }
-            if (ownsTrigger || localBuiltIn) && n > epoch { interrupt() }
+            if (ownsTrigger || localBuiltIn || waitingForAudio) && n > epoch { interrupt() }
             epoch = n
             owner = target
             phase = target == nil ? .idle : .starting
@@ -237,9 +293,11 @@ final class DictationCoordinator {
             changed()
         case .grant(let n) where !leader && n == epoch && n > lastGrant && owner == .receiver:
             lastGrant = n
+            if builtInEnabled && localFallback() { complete(.failed); return }
             execute()
         case .grantBuiltIn(let n) where !leader && n == epoch && n > lastGrant && owner == .receiver:
             lastGrant = n
+            if builtInEnabled && localFallback() { complete(.failed); return }
             usingBuiltIn = true
             execute()
         case .switchToRecorder(let n) where !leader && n == epoch:
@@ -258,19 +316,30 @@ final class DictationCoordinator {
         }
     }
 
+    private func retireRemoteGrant() {
+        if pending?.localHardware != true { pending = nil }
+        if owner == .receiver { reset("接收端已独立，撤回旧请求") }
+    }
+
     private func decide() {
         guard let intent = pending else { return }
         let age = clock()-intent.at
-        if online && !direct {
-            guard compatible, let (_,seen) = peer, seen >= intent.at, age >= 0.12 else {
+        if online && !direct && !intent.localHardware {
+            guard compatible, let (_,seen) = peer, seen >= intent.at, age >= 0.12,
+                  !peerCanFallback || hasFreshReply() else {
                 if age > 1.9 { pending = nil; log("未收到最新活动，放弃本次请求") }
                 return
             }
         }
         pending = nil
-        guard !deferStart(), age < 2, direct || !online || remotePresence != nil else { return }
-        let choice = direct ? (Optional(here),"智能独立") : Presence.choose(local(),remotePresence,last:last)
+        let localOnly = direct || intent.localHardware
+        guard !deferStart(), age < 2, localOnly || !online || remotePresence != nil else { return }
+        let choice = localOnly ? (Optional(here),"本机模式") : Presence.choose(local(),remotePresence,last:last)
         guard let selected = choice.0 else { log(choice.1); return }
+        if selected == .receiver && !direct && (peerLocalControl || (peerCanFallback && linkDelayed())) {
+            log("网络延迟，请在接收端本机听写")
+            return
+        }
         if !direct && selected == .receiver && peerBuiltIn && linkDelayed() {
             usingBuiltIn = true
             log("网络延迟，接收端本次使用内置麦克风")
@@ -314,6 +383,21 @@ final class DictationCoordinator {
             return
         }
         guard route(here) else { complete(.failed); return }
+        if !leader {
+            // A grant sets up the decoder. Only actual audio can open the IME.
+            waitingForAudio = true
+            frameDeadline = clock() + 1.5
+            return
+        }
+        trigger()
+    }
+
+    func receivedRecorderFrame() {
+        guard waitingForAudio, phase == .starting, !leader, owner == here else { return }
+        guard clock() < frameDeadline, !(builtInEnabled && localFallback()),
+              local().ready, mic() == false else { complete(.failed); return }
+        waitingForAudio = false
+        log("已收到录音豆首帧")
         trigger()
     }
 
@@ -343,12 +427,16 @@ final class DictationCoordinator {
             _ = toggle(.finish)
             log("中断后收到迟到的麦克风开启，已请求结束")
         }
-        if role == .receiver && !direct && compatible && clock()-lastPresence >= 0.095 {
+        if role == .receiver && (!direct || localControl) && compatible && clock()-lastPresence >= 0.095 {
             lastPresence = clock()
             send(.presence(local()))
         }
         if leader { decide() }
         guard let owner else { return }
+        if waitingForAudio && (clock() >= frameDeadline || (builtInEnabled && localFallback())) {
+            complete(.failed)
+            return
+        }
         if localBuiltIn && (clock() >= frameDeadline || !builtInEnabled ||
                             phase == .blocked || (phase == .stopping && clock() > deadline)) {
             interrupt()
@@ -377,12 +465,14 @@ final class DictationCoordinator {
     }
 
     private func complete(_ result: TurnResult) {
+        if result == .ended && owner == here && ownsTrigger { lastLocalEnd = clock() }
         if !leader && online { send(.result(epoch,result)) }
         reset(result == .ended ? "麦克风已关闭" : "执行未确认，不重试")
     }
 
     private func reset(_ message: String) {
         if localBuiltIn { stopBuiltIn() }
+        waitingForAudio = false
         usingBuiltIn = false
         let wasLocal = ownsTrigger || leader || owner == here
         ownsTrigger = false
