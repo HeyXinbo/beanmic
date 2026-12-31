@@ -150,6 +150,9 @@ private func ready(_ click: UInt32, _ focused: Bool = true, mic: Bool = false) -
     replay.forEach { p.guest.packet($0) }
     p.time += 3
     p.host.tick()
+    #expect(p.host.phase == .starting)
+    p.time += 1.1
+    p.host.tick()
     #expect(p.host.phase == .blocked)
     p.host.request()
     p.pump()
@@ -380,4 +383,81 @@ private func ready(_ click: UInt32, _ focused: Bool = true, mic: Bool = false) -
             #expect(output?.floatChannelData?[0][42] == 0.375)
         } else { #expect(output == nil) }
     }
+}
+
+@Test @MainActor func latePresenceAndDelayedAckDoNotReplayShortcut() {
+    let p = Pair()
+    p.start()
+    p.host.request()
+    p.time += 1.3
+    p.host.tick()
+    #expect(p.host.busy && p.hostEvents == 0)
+    p.guest.tick()
+    p.pump()
+    p.host.tick()
+    p.pump()
+    p.guest.tick()
+    p.time += 2.8
+    p.host.tick()
+    p.pump()
+    #expect(p.host.phase == .active && p.guestMic && p.hostEvents == 0)
+    p.guest.space()
+    p.advance()
+    #expect(!p.guestMic && p.guestEvents == 2)
+}
+
+@Test @MainActor func delayedLinkUsesBuiltInOnlyForNewReceiverTurn() {
+    let p = Pair()
+    p.start()
+    p.guest.builtInEnabled = true
+    p.host.packet(.builtInAvailable(true))
+    p.host.linkDelayed = { true }
+    p.guest.startBuiltIn = { $0() }
+    p.host.request()
+    p.advance()
+    #expect(p.guestMic && p.guest.usingBuiltIn && p.host.usingBuiltIn)
+    p.host.linkDelayed = { false }
+    p.advance()
+    #expect(p.guest.usingBuiltIn && p.guestEvents == 1)
+    p.guest.space()
+    p.advance()
+    p.advance(1)
+    p.host.request()
+    p.advance()
+    #expect(p.guestMic && !p.guest.usingBuiltIn && p.hostEvents == 0)
+    p.guest.space()
+    p.advance()
+    #expect(!p.guestMic && p.guestEvents == 4)
+}
+
+@Test @MainActor func splitSharedGestureNeedsFreshClickAndNeverReplays() {
+    let p = Pair()
+    p.start()
+    p.host.packet(.bluetooth(.smart))
+    p.host.disconnect()
+    p.guest.disconnect()
+    p.guest.setDirect(true)
+    p.guest.builtInEnabled = true
+    p.guest.startBuiltIn = { $0() }
+    p.advance(3.5)
+    p.host.request()
+    p.guest.request()
+    p.advance()
+    #expect(p.guestMic && p.hostEvents == 0)
+    p.guest.space()
+    p.advance()
+    #expect(!p.guest.busy && p.guestEvents == 2)
+}
+
+@Test @MainActor func lateCapabilityNegotiatesOnlyOncePerConnection() {
+    let p = Pair()
+    p.guest.send = { [unowned p] in p.upstream.append($0) }
+    p.guest.connect(supported: false)
+    #expect(p.upstream.isEmpty)
+    p.guest.connect(supported: true)
+    p.guest.connect(supported: true)
+    #expect(p.upstream.count == 1)
+    p.guest.disconnect()
+    p.guest.connect(supported: true)
+    #expect(p.upstream.count == 2)
 }

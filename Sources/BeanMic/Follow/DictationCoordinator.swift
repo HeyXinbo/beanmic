@@ -23,7 +23,7 @@ final class DictationCoordinator {
         interrupt()
         direct = value
         if !value { epoch = pairedRevision }
-        cooldown = clock()+0.35
+        cooldown = max(cooldown, clock()+0.35)
     }
     var remoteActive: Bool { owner != nil && owner != here && phase == .active }
     var sourceOpen = false
@@ -35,9 +35,13 @@ final class DictationCoordinator {
     private var frameDeadline = Double.infinity
     private var localBuiltIn: Bool { usingBuiltIn && owner == here }
     var deferStart: () -> Bool = { false }
+    var linkDelayed: () -> Bool = { false }
+    private var splitAt: TimeInterval?
+    private var smartPeer = false
     private var peerPreset: UInt8?
     private var peer: (Presence,TimeInterval)?
     private var online = false
+    private var sentHello = false
     private var lastPresence = -Double.infinity
     private var epoch: UInt64 = 0
     private var sequence: UInt64 = 0
@@ -92,13 +96,19 @@ final class DictationCoordinator {
     }
 
     func connect(supported: Bool) {
-        guard !online else { return }
         online = true
-        if role == .receiver && supported { send(.hello(preset.rawValue)) }
+        // Bonjour metadata can arrive after TLS is ready during rediscovery.
+        if role == .receiver && supported && !sentHello {
+            sentHello = true
+            send(.hello(preset.rawValue))
+        }
     }
 
     func disconnect() {
+        if compatible && (smartPeer || role == .receiver) { splitAt = clock() }
+        smartPeer = false
         online = false
+        sentHello = false
         peerPreset = nil
         peerBuiltIn = false
         peer = nil
@@ -135,6 +145,15 @@ final class DictationCoordinator {
             send(.request(sequence,epoch))
             log("接收端请求 \(sequence)")
             return
+        }
+        // A shared keyboard can echo modifiers on both Macs during a split.
+        // Require a fresh local click for new shortcuts in the recovery window.
+        if !hardware, owner == nil, !online || direct, let splitAt {
+            let age = clock() - splitAt
+            if age < 120 && Double(local().click) >= min(age, 4) * 1000 {
+                log("网络中断，请先点本机输入框")
+                return
+            }
         }
         receiveIntent(hardware ? "录音豆" : here.title)
     }
@@ -198,6 +217,7 @@ final class DictationCoordinator {
         if case .state(let n,_) = p { pairedRevision = n }
         if direct { return }
         switch p {
+        case .bluetooth(let mode) where role == .host: smartPeer = mode != .networkOnly
         case .builtInAvailable(let enabled) where role == .host: peerBuiltIn = enabled
         case .presence(let value) where leader: peer = (value,clock())
         case .request(let n,let seen) where leader:
@@ -243,15 +263,18 @@ final class DictationCoordinator {
         let age = clock()-intent.at
         if online && !direct {
             guard compatible, let (_,seen) = peer, seen >= intent.at, age >= 0.12 else {
-                if age > 1.1 { pending = nil; log("未收到最新活动，放弃本次请求") }
+                if age > 1.9 { pending = nil; log("未收到最新活动，放弃本次请求") }
                 return
             }
         }
         pending = nil
-        guard !deferStart(), age < 1.5 else { return }
+        guard !deferStart(), age < 2, direct || !online || remotePresence != nil else { return }
         let choice = direct ? (Optional(here),"智能独立") : Presence.choose(local(),remotePresence,last:last)
         guard let selected = choice.0 else { log(choice.1); return }
-        if !sourceOpen {
+        if !direct && selected == .receiver && peerBuiltIn && linkDelayed() {
+            usingBuiltIn = true
+            log("网络延迟，接收端本次使用内置麦克风")
+        } else if !sourceOpen {
             guard selected == .receiver, direct ? builtInEnabled : peerBuiltIn else {
                 log("请先开启录音豆")
                 return
@@ -261,7 +284,7 @@ final class DictationCoordinator {
         epoch &+= 1
         owner = selected
         cooldown = clock()+0.55
-        deadline = clock() + (usingBuiltIn ? 5 : 2.2)
+        deadline = clock() + (usingBuiltIn ? 5 : 4)
         phase = .starting
         log("\(intent.source) → \(selected.title) · \(choice.1)")
         if online && compatible && !direct && selected == .receiver { send(.state(epoch,selected)) }

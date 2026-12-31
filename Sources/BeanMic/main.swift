@@ -141,6 +141,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 statusTitle = text("正在连接录音豆…", "Connecting to recorder…")
             case let (.readingSerial(index, total), _):
                 statusTitle = text("正在读取录音豆序列号", "Reading recorder serial numbers") + " · \(index)/\(total)"
+            case (.waitingForAdvertisement, _):
+                statusTitle = text("未发现录音豆 · 蓝牙可能仍由主机占用", "Recorder not visible · Host may still hold Bluetooth")
             case (.searching, _):
                 statusTitle = text("正在搜索录音豆…", "Looking for recorder…")
             case let (.failed(msg), _):
@@ -167,8 +169,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        if let follow = controller.follow, follow.direct {
+        if let follow = controller.follow, follow.networkDelayed {
+            menu.addItem(withTitle: language.status("双机网络延迟 · 等待恢复"), action: nil, keyEquivalent: "")
+        } else if let follow = controller.follow, follow.direct {
             menu.addItem(withTitle: language.status(follow.directStatus), action: nil, keyEquivalent: "")
+            if !follow.connected && follow.turns?.builtInEnabled == true && controller.connectionState != .ready {
+                menu.addItem(withTitle: language.status("网络中断 · 点本机输入框后可用内置麦克风"), action: nil, keyEquivalent: "")
+            }
         } else if let follow = controller.follow, !controller.receiverOnly, controller.streamPhase == .idle {
             menu.addItem(withTitle: language.status(follow.status), action: nil, keyEquivalent: "")
         }

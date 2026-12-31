@@ -4,6 +4,13 @@
 
 [中文说明](README.zh-CN.md)
 
+## 1.5.3 · Recovering from network interruptions
+
+Update both Macs and enable coordinated dictation. BeanMic keeps the connection through short stalls. When the host detects delays, a new MacBook turn can use its built-in microphone if fallback is enabled. A local sentence can finish after the link comes back. An interrupted remote turn never restarts on another Mac.
+
+- **During an outage**, Smart Standalone with built-in fallback lets the MacBook dictate while it waits for the host. Wait about three seconds, click the intended text field, then tap Left Option + Left Command within four seconds. Press Space to finish. For two minutes after a split, new shortcuts require a recent local click to reduce Universal Control echoes. The recorder button is unaffected.
+- **Bluetooth handoff** starts with about 12 seconds for the paired link to recover. The MacBook then looks for a visible or locally connected recorder and verifies its serial number. It avoids repeatedly connecting to a cached address while the host still holds Bluetooth. An invisible recorder may also be in its case or out of range.
+
 ## 1.5.2 · Recorder icons
 
 The blue and white app icon shows a round recorder with a waveform cutout. The menu bar icon follows the system foreground color. An outlined disc means ready, a solid disc with a waveform means audio is active, an exclamation mark means audio was interrupted, and a slash means disconnected. When the recorder or case is below 20% and isn’t charging, a small battery appears at the lower right. Hover over the icon to see which component needs charging and its remaining charge.
@@ -69,7 +76,7 @@ At the start of each dictation, BeanMic selects the Mac with the most recent key
 | --- | --- |
 | Both Macs are online | The host connects to the recorder over Bluetooth. When the receiver is selected, the host forwards encrypted audio over the LAN. |
 | The receiver is offline or locked | New dictation sessions go to the unlocked host. |
-| You take the MacBook away | With Smart Standalone enabled, the unlocked MacBook starts trying to connect over Bluetooth after about six seconds without the host. |
+| You take the MacBook away | With Smart Standalone enabled, an unlocked MacBook tries Bluetooth after about six seconds at startup or twelve seconds after losing a paired link. |
 | You return | Once the host connection has been stable for about three seconds and dictation and cleanup have finished, the MacBook releases Bluetooth. Pairing stays intact. |
 
 ### Pair the Macs

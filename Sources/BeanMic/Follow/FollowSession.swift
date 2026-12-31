@@ -91,6 +91,10 @@ final class FollowSession {
     private var sleeping = false
     private var releasedForSleep = false
     var direct: Bool { handoff.direct }
+    var scanBeforeConnecting: Bool { handoff.scanFirst }
+    var networkDelayed: Bool { network.delayed }
+    // Local IME control can recover before we have permission to probe BLE.
+    private var independent: Bool { direct || turns?.direct == true }
     private var smart: Bool { config.role == .receiver && config.smartStandalone }
 
     var target: FollowRouter.Target { router.target }
@@ -114,10 +118,14 @@ final class FollowSession {
         if direct { return directStatus }
         if connected, let turns, !turns.compatible { return turns.peerStatus }
         guard connected else {
+            if smart && handoff.lostHost {
+                return turns?.builtInEnabled == true ? "网络中断 · 点本机输入框后可用内置麦克风" : "网络中断 · 正在重连主机"
+            }
             if smart { return "智能独立 · 等待主机或转为直连" }
             return network.status
         }
         if config.role == .receiver {
+            if network.delayed { return "双机网络延迟 · 等待恢复" }
             if !audio.isRunning { return "已连接 · 等待 BlackHole 2ch" }
             if !canTrigger() { return "已连接 · 请检查语音输入法和辅助功能" }
             return "已连接主机 · 等待输入"
@@ -131,7 +139,7 @@ final class FollowSession {
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var activity: UInt32 {
-        !direct && !sleeping && audio.isRunning && canTrigger() ? readIdle() : .max
+        !independent && !sleeping && audio.isRunning && canTrigger() ? readIdle() : .max
     }
 
     init?(config: FollowConfig, audio: FollowAudioOutput,
@@ -165,7 +173,11 @@ final class FollowSession {
                 }
                 coordinator.stopBuiltIn = { [weak self] in self?.builtIn.stop() }
             }
-            coordinator.deferStart = { [weak self] in self?.handoffPending == true }
+            coordinator.linkDelayed = { [weak self] in self?.network.delayed == true }
+            coordinator.deferStart = { [weak self] in
+                guard let self else { return true }
+                return self.handoffPending || self.hostHandoff.receiverIndependent
+            }
             coordinator.route = { [weak self] in self?.assign($0) ?? false }
             coordinator.send = { [weak self] in self?.network.send(.turn($0)) }
             coordinator.changed = { [weak self] in self?.onChange?() }
@@ -232,7 +244,9 @@ final class FollowSession {
             self.peerReceipt = nil
             if self.target == .remote { self.preserveRecording = true }
             if self.config.role == .host { self.hostHandoff.disconnect(now: self.now) }
+            let recoverLocally = self.smart && self.turns?.compatible == true && !self.sleeping
             self.turns?.disconnect()
+            if recoverLocally { self.turns?.setDirect(true) }
             if self.config.role == .host { self.checkHandoff() }
             self.manualReceiverActive = false
             self.handoff.observe(connected: false, now: self.now)
@@ -274,10 +288,10 @@ final class FollowSession {
 
     private func reportReceiverMode() {
         guard config.role == .receiver, network.supportsHandoff, turns?.compatible == true else { return }
-        let mode: ReceiverMode = direct ? .direct : (smart ? .smart : .networkOnly)
+        let mode: ReceiverMode = independent ? .direct : (smart ? .smart : .networkOnly)
         network.send(.turn(.bluetooth(mode)))
         if network.supportsBuiltIn {
-            network.send(.turn(.builtInAvailable(!direct && turns?.builtInEnabled == true)))
+            network.send(.turn(.builtInAvailable(!independent && turns?.builtInEnabled == true)))
         }
     }
 
@@ -295,6 +309,13 @@ final class FollowSession {
         }
         guard smart else { return }
         let busy = receiving || bluetoothBusy() || target == .local || turns?.busy == true
+        // Rejoin promptly if the host returned during the network-only grace
+        // period. A local sentence keeps its microphone through the last frame.
+        if !direct, connected, turns?.direct == true, turns?.compatible == true, !busy {
+            turns?.setDirect(false)
+            reportReceiverMode()
+            onChange?()
+        }
         guard let enable = handoff.update(connected: connected, unlocked: readIdle() != .max,
                                           busy: busy, now: now) else { return }
         // Request BLE cancellation before the next activity report can
@@ -347,7 +368,10 @@ final class FollowSession {
     func wake() {
         guard sleeping else { return }
         sleeping = false
-        if !direct { handoff = SmartStandalone() }
+        if !direct {
+            handoff = SmartStandalone()
+            turns?.setDirect(false)
+        }
         handoff.observe(connected: false, now: now)
         network.start()
         if releasedForSleep {
@@ -572,7 +596,12 @@ final class FollowSession {
             if let turns {
                 turns.connect(supported: network.supportsTurns)
                 turns.packet(message)
-                if case .hello = message { reportReceiverMode() }
+                if case .hello = message {
+                    if smart, !direct, turns.direct, !turns.busy, turns.compatible {
+                        turns.setDirect(false)
+                    }
+                    reportReceiverMode()
+                }
                 if case .bluetooth(let mode) = message, turns.compatible {
                     hostHandoff.report(mode)
                     Log.write("接收端蓝牙模式：\(mode)")

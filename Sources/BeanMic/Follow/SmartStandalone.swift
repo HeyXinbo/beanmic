@@ -7,10 +7,15 @@ import Foundation
 struct SmartStandalone {
     private(set) var direct = false
     private var online: Bool?
+    private(set) var lostHost = false
+    // A cold start away from the desk has no paired session to recover.
+    // After an actual split, give discovery and one full handshake priority.
+    var scanFirst: Bool { direct && lostHost }
     private var since: TimeInterval = 0
 
     mutating func observe(connected: Bool, now: TimeInterval) {
         if connected != online {
+            if online == true && !connected { lostHost = true }
             online = connected
             since = now
         }
@@ -24,7 +29,7 @@ struct SmartStandalone {
         if direct {
             guard connected, now - since >= 3 else { return nil }
         } else {
-            guard !connected, unlocked, now - since >= 6 else { return nil }
+            guard !connected, unlocked, now - since >= (lostHost ? 12 : 6) else { return nil }
         }
         direct.toggle()
         return direct
@@ -40,6 +45,7 @@ struct HostHandoff {
     var pending: Bool { offlineSince != nil && !released }
     var needsObservation: Bool { released || lostSmartPeer != nil }
     private var peer: ReceiverMode?
+    var receiverIndependent: Bool { peer == .direct }
     private var lostSmartPeer: TimeInterval?
     private var offlineSince: TimeInterval?
     private var recoveredSince: TimeInterval?

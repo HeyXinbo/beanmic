@@ -13,7 +13,9 @@ import Testing
     #expect(mode.update(connected: false, unlocked: true, busy: false, now: 10) == nil)
     #expect(mode.update(connected: false, unlocked: false, busy: false, now: 12) == nil)
     #expect(mode.update(connected: false, unlocked: true, busy: true, now: 15) == nil)
-    #expect(mode.update(connected: false, unlocked: true, busy: false, now: 16) == true)
+    #expect(mode.update(connected: false, unlocked: true, busy: false, now: 16) == nil)
+    #expect(mode.update(connected: false, unlocked: true, busy: true, now: 18) == nil)
+    #expect(mode.update(connected: false, unlocked: true, busy: false, now: 19) == true)
     #expect(mode.direct)
     #expect(mode.update(connected: false, unlocked: true, busy: false, now: 30) == nil)
 }
@@ -175,4 +177,43 @@ import Testing
 @Test @MainActor func newlyDiscoveredRecorderCanTakeThirteenSecondsToConnect() {
     #expect(RecorderProbe.connectionTimeout(cached: false) > 13)
     #expect(RecorderProbe.connectionTimeout(cached: true) < 8)
+}
+
+@Test func jitterRecoversWithoutDisconnectAndThenExpires() {
+    var health = FollowHealth()
+    health.received(at: 10)
+    #expect(!health.delayed(at: 10.5))
+    #expect(health.delayed(at: 11.66))
+    #expect(!health.expired(at: 13.58))
+    health.received(at: 13.58)
+    #expect(health.delayed(at: 14))
+    for t in 14...18 { health.received(at: Double(t)) }
+    #expect(!health.delayed(at: 18))
+    #expect(!health.expired(at: 23.99))
+    #expect(health.expired(at: 24))
+}
+
+@Test func controlSurvivesBackpressure() {
+    #expect(FollowHealth.action(for: .heartbeat, queued: 4) == .skip)
+    #expect(FollowHealth.action(for: .activity(2), queued: 8) == .skip)
+    #expect(FollowHealth.action(for: .opus(Data([1])), queued: 12) == .skip)
+    #expect(FollowHealth.action(for: .turn(.finish(6)), queued: 24) == .send)
+    #expect(FollowHealth.action(for: .turn(.result(6, .ended)), queued: 12) == .send)
+    #expect(FollowHealth.action(for: .stop, queued: 25) == .close)
+}
+
+@Test func repeatedLossAndBriefReconnectNeverProbeCachedRecorder() {
+    var state = SmartStandalone()
+    state.observe(connected: true, now: 0)
+    state.observe(connected: false, now: 10)
+    #expect(state.update(connected: false, unlocked: true, busy: false, now: 18) == nil)
+    state.observe(connected: true, now: 19)
+    state.observe(connected: false, now: 20)
+    #expect(state.update(connected: false, unlocked: true, busy: false, now: 31.9) == nil)
+    #expect(state.update(connected: false, unlocked: true, busy: false, now: 32) == true)
+    #expect(state.scanFirst)
+    state.observe(connected: true, now: 33)
+    #expect(state.update(connected: true, unlocked: true, busy: true, now: 37) == nil)
+    #expect(state.update(connected: true, unlocked: true, busy: false, now: 38) == false)
+    #expect(!state.scanFirst)
 }

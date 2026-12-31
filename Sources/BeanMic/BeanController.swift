@@ -35,6 +35,7 @@ final class BeanController {
     enum ConnectionState: Equatable {
         case idle
         case searching
+        case waitingForAdvertisement
         case readingSerial(Int, Int)
         case connecting
         case ready
@@ -437,7 +438,11 @@ final class BeanController {
         let known = (try? String(contentsOf: lastDeviceURL, encoding: .utf8))
             .flatMap { UUID(uuidString: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
         let wanted = pendingChoice?.serial ?? pinnedSerial
-        if let wanted, let hint = pendingChoice?.id ?? known {
+        // A dropped LAN session is not evidence that the host released BLE.
+        // Avoid a pending connection to its cached peripheral. Require a live
+        // advertisement or a connection already present on this Mac.
+        let scanFirst = follow?.scanBeforeConnecting == true
+        if !scanFirst, let wanted, let hint = pendingChoice?.id ?? known {
             connectionState = .connecting
             if let match = try await identify(hint, expected: wanted, scanner: scanner, cached: true), match.matches(wanted) {
                 return match
@@ -446,8 +451,8 @@ final class BeanController {
 
         while true {
             try verifyDiscovery(scanner)
-            connectionState = .searching
-            let nearby = await scanner.scan(seconds: 9)
+            if connectionState != .waitingForAdvertisement { connectionState = .searching }
+            let nearby = await scanner.scan(seconds: scanFirst ? 4 : 9)
             try verifyDiscovery(scanner)
             // Some firmware advertises the service in service data only.
             // Filter the results after scanning to include those advertisements.
@@ -457,6 +462,13 @@ final class BeanController {
             var found: [RecorderIdentity] = []
             var unavailable = 0
             let unique = ids.filter { seen.insert($0).inserted }
+            if scanFirst && unique.isEmpty {
+                if connectionState != .waitingForAdvertisement {
+                    Log.write("主机暂不可达，等待录音豆广播或网络恢复")
+                    connectionState = .waitingForAdvertisement
+                }
+                continue
+            }
             for (index, id) in unique.enumerated() {
                 connectionState = .readingSerial(index + 1, unique.count)
                 guard let device = try await identify(id, expected: wanted, scanner: scanner) else {

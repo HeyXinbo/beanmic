@@ -20,8 +20,11 @@ final class FollowLink {
     private(set) var supportsHandoff = false
     private(set) var supportsTurns = false
     private(set) var supportsDictation = false
-    private var nextAttempt = Date.distantPast
-    private var expires = Date.distantPast
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private var nextAttempt: TimeInterval = 0
+    private var handshakeDeadline: TimeInterval = 0
+    private var health = FollowHealth()
+    var delayed: Bool { ready && health.delayed(at: now) }
     private var queued = 0
 
     private(set) var ready = false
@@ -60,13 +63,17 @@ final class FollowLink {
 
     private func tick() {
         if connection != nil {
-            if Date() > expires { disconnect(); return }
+            if ready ? health.expired(at: now) : now >= handshakeDeadline {
+                if ready { Log.write("双机连接连续 6 秒未收到数据，正在重连") }
+                disconnect()
+                return
+            }
             if ready {
                 MacActivity.samplePointer()
                 send(role == .host ? .heartbeat : .activity(activity()))
             }
         }
-        guard Date() >= nextAttempt else { return }
+        guard now >= nextAttempt else { return }
         if role == .host && listener == nil { advertise() }
         if role == .receiver {
             if browser == nil { discover() }
@@ -88,7 +95,7 @@ final class FollowLink {
                     case .failed:
                         server.cancel()
                         self.listener = nil
-                        self.nextAttempt = Date().addingTimeInterval(3)
+                        self.nextAttempt = self.now + 3
                         self.status = "无法发布主机，请检查本地网络权限"
                     case .waiting: self.status = "等待本地网络权限"
                     case .ready: if !self.ready { self.status = "等待接收端连接" }
@@ -108,7 +115,7 @@ final class FollowLink {
             server.start(queue: .main)
         } catch {
             status = "启动监听失败，正在重试"
-            nextAttempt = Date().addingTimeInterval(3)
+            nextAttempt = now + 3
         }
     }
 
@@ -123,7 +130,7 @@ final class FollowLink {
                     scanner.cancel()
                     self.endpoint = nil
                     self.browser = nil
-                    self.nextAttempt = Date().addingTimeInterval(3)
+                    self.nextAttempt = self.now + 3
                     self.status = "搜索失败，请检查本地网络权限"
                 case .waiting: self.status = "等待本地网络权限"
                 case .ready: if !self.ready { self.status = "正在搜索配对主机…" }
@@ -139,6 +146,9 @@ final class FollowLink {
                     return name == self.key.service
                 }
                 self.endpoint = match?.endpoint
+                // A missing Bonjour record does not revoke negotiated features
+                // of a live, authenticated connection.
+                if self.ready && match == nil { return }
                 if case .bonjour(let txt) = match?.metadata {
                     self.supportsSerialSync = txt.dictionary["serial"] == "1"
                     self.supportsBuiltIn = txt.dictionary["builtin"] == "1"
@@ -159,14 +169,15 @@ final class FollowLink {
 
     func attach(_ peer: NWConnection) {
         connection = peer
-        expires = Date().addingTimeInterval(6)
+        handshakeDeadline = now + 8
+        health = FollowHealth()
         peer.stateUpdateHandler = { [weak self, weak peer] state in
             MainActor.assumeIsolated {
                 guard let self, let peer, self.connection === peer else { return }
                 switch state {
                 case .ready:
                     self.ready = true
-                    self.expires = Date().addingTimeInterval(2)
+                    self.health.received(at: self.now)
                     self.status = "加密连接已建立"
                     self.receive(peer, bodySize: nil)
                     self.send(self.role == .host ? .heartbeat : .activity(self.activity()))
@@ -185,15 +196,22 @@ final class FollowLink {
         connection = nil
         queued = 0
         peer?.cancel()
-        nextAttempt = Date().addingTimeInterval(1)
-        if wasReady { onDisconnect?() }
+        nextAttempt = now + 1
+        if wasReady {
+            Log.write("双机连接中断，优先恢复网络")
+            onDisconnect?()
+        }
         status = role == .host ? "等待接收端连接" : "正在搜索配对主机…"
     }
 
     func send(_ packet: FollowPacket) {
         guard ready, let peer = connection else { return }
         // Do not accumulate stale audio on a congested network. Never drop a stop in isolation.
-        guard queued < 25 else { disconnect(); return }
+        switch FollowHealth.action(for: packet, queued: queued) {
+        case .skip: return
+        case .close: disconnect(); return
+        case .send: break
+        }
         queued += 1
         peer.send(content: packet.wire, completion: .contentProcessed { [weak self, weak peer] error in
             MainActor.assumeIsolated {
@@ -216,8 +234,9 @@ final class FollowLink {
                     self.receive(peer, bodySize: size)
                 } else {
                     guard let packet = FollowPacket(payload: data, for: self.role) else { self.disconnect(); return }
-                    self.expires = Date().addingTimeInterval(2)
+                    self.health.received(at: self.now)
                     self.onPacket?(packet)
+                    guard self.connection === peer else { return }
                     if done { self.disconnect() } else { self.receive(peer, bodySize: nil) }
                 }
             }
