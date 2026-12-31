@@ -214,6 +214,33 @@ import Testing
     #expect(state.scanFirst)
     state.observe(connected: true, now: 33)
     #expect(state.update(connected: true, unlocked: true, busy: true, now: 37) == nil)
-    #expect(state.update(connected: true, unlocked: true, busy: false, now: 38) == false)
+    #expect(state.update(connected: true, unlocked: true, busy: false, now: 38) == nil)
+    #expect(state.update(connected: true, unlocked: true, busy: false, now: 45) == false)
     #expect(!state.scanFirst)
+}
+
+@Test func unrelatedAdvertisementsAreNotRepeatedlyProbed() {
+    let other = UUID(), unavailable = UUID(), wanted = UUID()
+    var probes = HandoffProbes()
+    probes.rejected(other, differentSerial: true, at: 0)
+    probes.rejected(unavailable, differentSerial: false, at: 0)
+    #expect(probes.candidates([other, unavailable], preferred: wanted, at: 10).isEmpty)
+    #expect(probes.candidates([other, wanted], preferred: wanted, at: 15) == [wanted])
+    #expect(probes.candidates([other, unavailable, wanted], preferred: wanted, at: 21) == [wanted, unavailable])
+    #expect(probes.candidates([other], preferred: wanted, at: 301) == [other])
+}
+
+@Test func burstOfShortReconnectsKeepsLocalControl() {
+    var state = SmartStandalone()
+    state.observe(connected: true, now: 0)
+    state.observe(connected: false, now: 60)
+    state.observe(connected: true, now: 72)
+    #expect(state.readyToReturn(at: 75))
+    state.observe(connected: false, now: 76)
+    state.observe(connected: true, now: 78)
+    #expect(!state.readyToReturn(at: 83))
+    #expect(state.readyToReturn(at: 90))
+    state.observe(connected: false, now: 160)
+    state.observe(connected: true, now: 166)
+    #expect(state.readyToReturn(at: 169))
 }

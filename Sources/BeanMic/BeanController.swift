@@ -398,6 +398,14 @@ final class BeanController {
                     return
                 } catch {
                     guard !Task.isCancelled else { return }
+                    if self.follow?.direct == true && (self.follow?.connected == true || !MacActivity.unlocked) {
+                        // During a provisional reconnect, pause discovery. A
+                        // stable return cancels this task and retires the link.
+                        while !Task.isCancelled && (self.follow?.connected == true || !MacActivity.unlocked) {
+                            try? await Task.sleep(for: .seconds(1))
+                        }
+                        continue
+                    }
                     self.connectionState = .failed("\(error)")
                     Log.write("连接失败（\(backoff)s 后重试）：\(error)")
                     try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
@@ -442,6 +450,7 @@ final class BeanController {
         // Avoid a pending connection to its cached peripheral. Require a live
         // advertisement or a connection already present on this Mac.
         let scanFirst = follow?.scanBeforeConnecting == true
+        var probes = HandoffProbes()
         if !scanFirst, let wanted, let hint = pendingChoice?.id ?? known {
             connectionState = .connecting
             if let match = try await identify(hint, expected: wanted, scanner: scanner, cached: true), match.matches(wanted) {
@@ -461,7 +470,9 @@ final class BeanController {
             var seen = Set<UUID>()
             var found: [RecorderIdentity] = []
             var unavailable = 0
-            let unique = ids.filter { seen.insert($0).inserted }
+            let visible = ids.filter { seen.insert($0).inserted }
+            let unique = scanFirst ? probes.candidates(visible, preferred: known,
+                at: ProcessInfo.processInfo.systemUptime) : visible
             if scanFirst && unique.isEmpty {
                 if connectionState != .waitingForAdvertisement {
                     Log.write("主机暂不可达，等待录音豆广播或网络恢复")
@@ -472,13 +483,22 @@ final class BeanController {
             for (index, id) in unique.enumerated() {
                 connectionState = .readingSerial(index + 1, unique.count)
                 guard let device = try await identify(id, expected: wanted, scanner: scanner) else {
+                    if scanFirst { probes.rejected(id, differentSerial: false, at: ProcessInfo.processInfo.systemUptime) }
                     unavailable += 1
                     continue
                 }
                 if device.matches(wanted) { return device }
+                if scanFirst && wanted != nil {
+                    probes.rejected(id, differentSerial: true, at: ProcessInfo.processInfo.systemUptime)
+                }
                 found.append(device)
             }
             if wanted != nil {
+                // A room full of other recorders is still a normal wait.
+                if scanFirst {
+                    connectionState = .waitingForAdvertisement
+                    continue
+                }
                 // Never replace a saved recorder just because another one is nearby.
                 throw LinkError.missing("已选择的录音豆")
             }

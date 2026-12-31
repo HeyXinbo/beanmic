@@ -115,7 +115,7 @@ final class FollowSession {
         case .local: return "正在本机收音"
         case .idle: break
         }
-        if direct { return directStatus }
+        if direct || (connected && independent) { return directStatus }
         if connected, let turns, !turns.compatible { return turns.peerStatus }
         guard connected else {
             if smart && handoff.lostHost {
@@ -309,9 +309,11 @@ final class FollowSession {
         }
         guard smart else { return }
         let busy = receiving || bluetoothBusy() || target == .local || turns?.busy == true
-        // Rejoin promptly if the host returned during the network-only grace
-        // period. A local sentence keeps its microphone through the last frame.
-        if !direct, connected, turns?.direct == true, turns?.compatible == true, !busy {
+        // A transient TCP handshake cannot end the local fallback. Require
+        // compatible control traffic and a quiet recovery interval first.
+        let returning = connected && independent && turns != nil
+        if returning && (turns?.compatible != true || network.delayed) { return }
+        if !direct, turns?.direct == true, handoff.readyToReturn(at: now), !busy {
             turns?.setDirect(false)
             reportReceiverMode()
             onChange?()
@@ -596,12 +598,7 @@ final class FollowSession {
             if let turns {
                 turns.connect(supported: network.supportsTurns)
                 turns.packet(message)
-                if case .hello = message {
-                    if smart, !direct, turns.direct, !turns.busy, turns.compatible {
-                        turns.setDirect(false)
-                    }
-                    reportReceiverMode()
-                }
+                if case .hello = message { reportReceiverMode() }
                 if case .bluetooth(let mode) = message, turns.compatible {
                     hostHandoff.report(mode)
                     Log.write("接收端蓝牙模式：\(mode)")

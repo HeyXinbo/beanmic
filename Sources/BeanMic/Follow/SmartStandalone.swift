@@ -12,10 +12,19 @@ struct SmartStandalone {
     // After an actual split, give discovery and one full handshake priority.
     var scanFirst: Bool { direct && lostHost }
     private var since: TimeInterval = 0
+    private var returnDelay: TimeInterval = 3
+
+    func readyToReturn(at now: TimeInterval) -> Bool {
+        online == true && now - since >= returnDelay
+    }
 
     mutating func observe(connected: Bool, now: TimeInterval) {
         if connected != online {
-            if online == true && !connected { lostHost = true }
+            if online == true && !connected {
+                // Consecutive short-lived connections are not a stable LAN.
+                returnDelay = lostHost && now - since < 30 ? 12 : 3
+                lostHost = true
+            }
             online = connected
             since = now
         }
@@ -27,7 +36,7 @@ struct SmartStandalone {
         observe(connected: connected, now: now)
         guard !busy else { return nil }
         if direct {
-            guard connected, now - since >= 3 else { return nil }
+            guard readyToReturn(at: now) else { return nil }
         } else {
             guard !connected, unlocked, now - since >= (lostHost ? 12 : 6) else { return nil }
         }
@@ -95,5 +104,24 @@ struct HostHandoff {
         released = true
         self.offlineSince = nil
         return false
+    }
+}
+
+/// Advertisements from other D3200s are not evidence of a host handoff.
+/// Cache only probe outcomes, never identities or audio, for this scan loop.
+struct HandoffProbes {
+    private var retryAfter: [UUID: TimeInterval] = [:]
+
+    mutating func candidates(_ visible: [UUID], preferred: UUID?, at now: TimeInterval) -> [UUID] {
+        retryAfter = retryAfter.filter { $0.value > now }
+        var ids = visible.filter { retryAfter[$0] == nil }
+        if let preferred, let index = ids.firstIndex(of: preferred) {
+            ids.swapAt(0, index)
+        }
+        return ids
+    }
+
+    mutating func rejected(_ id: UUID, differentSerial: Bool, at now: TimeInterval) {
+        retryAfter[id] = now + (differentSerial ? 300 : 20)
     }
 }

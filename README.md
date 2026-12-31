@@ -9,7 +9,7 @@
 Update both Macs and enable coordinated dictation. BeanMic keeps the connection through short stalls. When the host detects delays, a new MacBook turn can use its built-in microphone if fallback is enabled. A local sentence can finish after the link comes back. An interrupted remote turn never restarts on another Mac.
 
 - **During an outage**, Smart Standalone with built-in fallback lets the MacBook dictate while it waits for the host. Wait about three seconds, click the intended text field, then tap Left Option + Left Command within four seconds. Press Space to finish. For two minutes after a split, new shortcuts require a recent local click to reduce Universal Control echoes. The recorder button is unaffected.
-- **Bluetooth handoff** starts with about 12 seconds for the paired link to recover. The MacBook then looks for a visible or locally connected recorder and verifies its serial number. It avoids repeatedly connecting to a cached address while the host still holds Bluetooth. An invisible recorder may also be in its case or out of range.
+- **Bluetooth handoff** starts with about 12 seconds for the paired link to recover. The MacBook then looks for a visible or locally connected recorder and verifies its serial number. It avoids repeatedly connecting to a cached address while the host still holds Bluetooth. A recorder may also be in its case or out of range. After repeated outages, the MacBook waits for about 12 seconds of stable connectivity before returning control.
 
 ## 1.5.2 · Recorder icons
 
